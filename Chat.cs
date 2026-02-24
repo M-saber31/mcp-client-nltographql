@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.AI;
 using Microsoft.Extensions.Logging;
@@ -161,27 +160,7 @@ public class ChatBot
             AnsiConsole.MarkupLine($"[yellow]Tool discovery completed. ({sw.Elapsed.TotalSeconds:F2}s)[/]");
             sw.Restart();
 
-            // Introspect schema for the system prompt
-            AnsiConsole.WriteLine("Introspecting GraphQL schema...");
-            var introspectTool = mcpTools.FirstOrDefault(t => t.Name == "introspect-schema");
-            string schemaSummary;
-            if (introspectTool != null)
-            {
-                var schemaResult = await mcpClient.CallToolAsync("introspect-schema");
-                var schemaJson = schemaResult.Content
-                    .Where(c => c.Type == "text")
-                    .Select(c => c.Text)
-                    .FirstOrDefault() ?? string.Empty;
-                schemaSummary = ExtractSchemaSummary(schemaJson);
-            }
-            else
-            {
-                schemaSummary = "Schema not available - use introspection tools if needed.";
-            }
-            AnsiConsole.MarkupLine($"[yellow]Schema introspection completed. ({sw.Elapsed.TotalSeconds:F2}s)[/]");
-            sw.Restart();
-
-            // Create the Azure OpenAI agent with MCP tools and schema baked into instructions
+            // Create the Azure OpenAI agent with MCP tools
             AnsiConsole.WriteLine("Initializing agent...");
 
             var azureClient = string.IsNullOrEmpty(azureOpenAIApiKey)
@@ -193,14 +172,19 @@ public class ChatBot
             var agent = chatClient.AsAIAgent(
                 instructions: $"""
                     You are an AI assistant that helps users query data via a GraphQL API.
-                    The API exposes the following queries:
 
-                    {schemaSummary}
+                    The schema is NOT provided upfront. Before writing any query, you MUST explore the schema
+                    using the available schema tools:
+                    - Use 'list-query-fields' to discover all available root-level queries.
+                    - Use 'get-query-field' to get the arguments and return type of a specific query field.
+                    - Use 'list-mutation-fields' to discover available mutations.
+                    - Use 'list-types' to see all types in the schema.
+                    - Use 'get-type' or 'get-type-fields' to inspect the fields of a specific type.
+                    - Use 'search-schema' to find types or fields matching a keyword.
 
                     Use a professional tone when answering and provide a summary of data instead of lists.
                     If users ask about topics you don't know, answer that you don't know. Today's date is {DateTime.Now:yyyy-MM-dd}.
                     You must use the provided query-graphql tool to query the GraphQL API with valid GraphQL query strings.
-                    If you need more details about the schema structure or available fields, use the introspect-schema tool.
                     IMPORTANT: Always use pagination arguments (e.g. first: 20) to limit query results. Never fetch all rows at once.
                     Only request the specific fields needed to answer the user's question — do not select all fields.
                     If the user needs aggregate data (counts, totals), prefer using available aggregate queries over fetching raw rows.
@@ -411,80 +395,4 @@ public class ChatBot
         AnsiConsole.MarkupLine("[bold yellow]---------------------------------------[/]");
     }
 
-    private static string ExtractSchemaSummary(string schemaJson)
-    {
-        try
-        {
-            var doc = JsonDocument.Parse(schemaJson);
-            var root = doc.RootElement;
-
-            JsonElement schema;
-            if (root.TryGetProperty("data", out var data) && data.TryGetProperty("__schema", out schema))
-            { }
-            else if (root.TryGetProperty("__schema", out schema))
-            { }
-            else
-            {
-                return schemaJson;
-            }
-
-            var queryTypeName = schema.GetProperty("queryType").GetProperty("name").GetString();
-            var mutationTypeName = schema.TryGetProperty("mutationType", out var mt) && mt.ValueKind != JsonValueKind.Null
-                ? mt.GetProperty("name").GetString()
-                : null;
-
-            var types = schema.GetProperty("types");
-            var sb = new StringBuilder();
-
-            foreach (var type in types.EnumerateArray())
-            {
-                var typeName = type.GetProperty("name").GetString();
-                if (typeName == null || typeName.StartsWith("__"))
-                    continue;
-
-                bool isQuery = typeName == queryTypeName;
-                bool isMutation = typeName == mutationTypeName;
-
-                if ((isQuery || isMutation) && type.TryGetProperty("fields", out var fields) && fields.ValueKind == JsonValueKind.Array)
-                {
-                    sb.AppendLine(isQuery ? "## Available Queries:" : "## Available Mutations:");
-
-                    foreach (var field in fields.EnumerateArray())
-                    {
-                        var fieldName = field.GetProperty("name").GetString();
-                        var description = field.TryGetProperty("description", out var desc) && desc.ValueKind == JsonValueKind.String
-                            ? desc.GetString()
-                            : null;
-
-                        sb.Append($"- {fieldName}");
-                        if (!string.IsNullOrEmpty(description))
-                            sb.Append($": {description}");
-
-                        if (field.TryGetProperty("args", out var args) && args.ValueKind == JsonValueKind.Array && args.GetArrayLength() > 0)
-                        {
-                            var argNames = new List<string>();
-                            foreach (var arg in args.EnumerateArray())
-                            {
-                                var argName = arg.GetProperty("name").GetString();
-                                if (argName != null)
-                                    argNames.Add(argName);
-                            }
-                            if (argNames.Count > 0)
-                                sb.Append($" (args: {string.Join(", ", argNames)})");
-                        }
-
-                        sb.AppendLine();
-                    }
-                    sb.AppendLine();
-                }
-            }
-
-            var summary = sb.ToString();
-            return string.IsNullOrWhiteSpace(summary) ? schemaJson : summary;
-        }
-        catch
-        {
-            return schemaJson;
-        }
-    }
 }
